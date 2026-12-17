@@ -252,11 +252,12 @@ function txMargin(tx){      // bagian marketer = (harga nota - harga kantor) x q
   return { total, missing, rows };
 }
 function txRealCost(tx){    // harga kantor sesuai stok yang benar-benar keluar (hanya item yang stoknya beda produk)
-  const op = tx.officePrices || {}; const rows = []; let total = 0, nota = 0, missing = 0;
+  const op = tx.officePrices || {}; const rows = []; let total = 0, nota = 0, missing = 0, fee = 0;
   (tx.items||[]).forEach(it=>{
     const src = itemSources(it);
     if(src.length===1 && src[0].pid===it.productId && Math.abs(src[0].qty-(Number(it.qty)||0))<1e-9) return;
     nota += (Number(it.price)||0) * (Number(it.qty)||0);
+    if(op[it.productId]!=null) fee += ((Number(it.price)||0) - Number(op[it.productId])) * (Number(it.qty)||0);
     src.forEach(x=>{
       const pr = state.products.find(p=>p.id===x.pid);
       const o = op[x.pid]!=null ? op[x.pid] : officePrices[x.pid];
@@ -265,7 +266,7 @@ function txRealCost(tx){    // harga kantor sesuai stok yang benar-benar keluar 
       rows.push({ item:it.name, name:pr?pr.name:'(produk dihapus)', qty:x.qty, office:Number(o), cost });
     });
   });
-  return { rows, total, nota, missing };
+  return { rows, total, nota, missing, fee };
 }
 function txPayments(txId){ return state.cashflow.filter(c=>c.ref===txId && c.source==='transaction' && c.type==='in').sort(cmpOldest); }
 function txStatus(tx){
@@ -278,7 +279,22 @@ const statusPill = key => key==='lunas'
   : key==='sebagian'
   ? '<span class="pill" style="background:rgba(201,150,47,.18);color:var(--brand2);">Sebagian</span>'
   : '<span class="pill" style="background:var(--danger);color:var(--danger-ink);">Belum bayar</span>';
-let state = { products: [], transactions: [], cashflow: [], stockIn: [], tab: 'dashboard', ready:false, role:'admin', kasMonth: nowMonth(), riwayatMonth: nowMonth() };
+function toast(msg, kind){
+  try{
+    let el = document.getElementById('ff-toast');
+    if(!el){
+      el = document.createElement('div'); el.id = 'ff-toast';
+      el.style.cssText = 'position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom,0px));transform:translateX(-50%) translateY(16px);color:#fff;padding:11px 20px;border-radius:999px;font-weight:700;font-size:14px;box-shadow:0 6px 20px rgba(0,0,0,.28);z-index:300;opacity:0;transition:opacity .22s,transform .22s;pointer-events:none;max-width:90vw;text-align:center;';
+      document.body.appendChild(el);
+    }
+    el.textContent = (kind==='del' ? '\u2713 ' : '\u2713 ') + (msg || 'Tersimpan');
+    el.style.background = kind==='del' ? '#555' : '#1f7a3f';
+    el.style.opacity = '1'; el.style.transform = 'translateX(-50%) translateY(0)';
+    clearTimeout(window.__toastT);
+    window.__toastT = setTimeout(()=>{ el.style.opacity = '0'; el.style.transform = 'translateX(-50%) translateY(16px)'; }, 2200);
+  }catch(e){}
+}
+let state = { products: [], transactions: [], cashflow: [], stockIn: [], tab: 'dashboard', ready:false, role:'admin', kasMonth: nowMonth(), riwayatMonth: nowMonth(), riwayatSub: null, email: '' };
 
 function allowedTabs(){ return isAdminOnly() ? ['produk','kasir','riwayat'] : ['dashboard','produk','kasir','kas','riwayat','bagihasil']; }
 function render(){
@@ -348,6 +364,7 @@ function renderProdukAdmin(){
       <div>
         <div style="font-weight:700;font-size:14px;">${esc(p.name)}</div>
         <div style="font-size:12px;color:var(--sub);">${p.category==='fillet'?'Fillet':'Utuh'}</div>
+        ${p.addedBy ? `<div style="font-size:10.5px;color:var(--sub);">Ditambahkan oleh ${esc(p.addedBy)}</div>` : ''}
         ${stockTotalsAdmin ? `<div style="font-size:11px;color:var(--sub);margin-top:4px;">Total pernah masuk: <b style="color:var(--ink);">${Number(stockTotalsAdmin[p.id]||0)} ${esc(p.unit||'')}</b></div>` : ''}
       </div>
       <div style="text-align:right;"><div style="font-weight:800;font-size:18px;">${p.stock}</div><div style="font-size:11px;color:var(--sub);">${esc(p.unit||'pcs')} tersedia</div>
@@ -356,6 +373,24 @@ function renderProdukAdmin(){
   return `
     <h1 style="font-size:18px;font-weight:800;margin:0 0 2px;">Stok Produk</h1>
     <p style="font-size:12px;color:var(--sub);margin:0 0 14px;">Stok yang tersedia saat ini</p>
+    <details class="card" style="padding:14px;margin-bottom:16px;">
+      <summary style="font-size:13px;font-weight:700;cursor:pointer;">+ Tambah produk baru</summary>
+      <form id="form-produk-admin" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+        <input name="name" placeholder="Nama produk (mis. Dori Fillet)" value="${esc(formDrafts.produkAdmin?.name||'')}" required>
+        <div style="display:flex;gap:8px;">
+          <select name="category" style="flex:1;">
+            <option value="fillet" ${formDrafts.produkAdmin?.category==='utuh'?'':'selected'}>Fillet</option>
+            <option value="utuh" ${formDrafts.produkAdmin?.category==='utuh'?'selected':''}>Ikan Utuh</option>
+          </select>
+          <input name="unit" placeholder="Satuan (kg/pack)" value="${esc(formDrafts.produkAdmin?.unit ?? 'kg')}" style="flex:1;">
+        </div>
+        <input name="stock" type="number" step="any" min="0" placeholder="Stok awal (opsional)" value="${formDrafts.produkAdmin?.stock ?? '0'}">
+        <div style="font-size:11px;color:var(--sub);">Tanggal diterima (kalau stok awal diisi)</div>
+        <input name="dateReceived" type="date" value="${formDrafts.produkAdmin?.dateReceived || todayInput()}" max="${todayInput()}">
+        <div style="font-size:11px;color:var(--sub);">Harga beli tidak perlu diisi. Produk akan tercatat ditambahkan oleh <b>${esc(state.email||'akun Anda')}</b>.</div>
+        <button type="submit" class="btn-primary">+ Simpan Produk Baru</button>
+      </form>
+    </details>
     ${rows}`;
 }
 function openOfficePrice(p){
@@ -391,7 +426,7 @@ function openOfficePrice(p){
       }
     }
     document.getElementById('modal-root').innerHTML='';
-    await fetchAll();
+    await fetchAll(); toast('Harga kantor tersimpan');
   };
 }
 // ---- Riwayat produk per bulan (geser bulan) ----
@@ -464,6 +499,7 @@ function renderProduk(){
         <div>
           <div style="font-weight:700;font-size:14px;">${esc(p.name)}</div>
           <div style="font-size:12px;color:var(--sub);">${p.category==='fillet'?'Fillet':'Utuh'} &middot; satuan ${esc(p.unit||'pcs')}</div>
+          ${p.addedBy ? `<div style="font-size:10.5px;color:var(--sub);">Ditambahkan oleh ${esc(p.addedBy)}</div>` : ''}
         </div>
         <div style="text-align:right;">
           <div style="font-weight:800;">${p.stock}</div>
@@ -612,7 +648,7 @@ function openProductHistory(p){
   if(sync) sync.onclick = async ()=>{
     if(!confirm(`Ubah stok ${p.name} dari ${p.stock} menjadi ${expected} sesuai riwayat?`)) return;
     await setStock(p.id, expected);
-    await fetchAll();
+    await fetchAll(); toast('Stok disamakan');
     const fresh = state.products.find(x=>x.id===p.id); if(fresh) openProductHistory(fresh);
   };
   document.querySelectorAll('[data-del-stockin]').forEach(b=>{
@@ -642,7 +678,7 @@ function openProductHistory(p){
 // ---------- KASIR (Transaksi/Nota) ----------
 let kasirCart = [];
 let kasirPaidTouched = false;
-let kasirDraft = { marketer:'', buyerName:'', buyerPhone:'', discount:0, shipping:0, paid:'', status:'lunas', date:'' };
+let kasirDraft = { marketer:'', buyerName:'', buyerPhone:'', discount:0, shipping:0, paid:'', status:'belum', date:'' };
 function loadKasirDraft(){
   try{
     const raw = localStorage.getItem('ff_kasir_draft');
@@ -655,7 +691,7 @@ function saveKasirDraft(){
 function clearKasirDraft(){
   try{ localStorage.removeItem('ff_kasir_draft'); }catch(e){}
   kasirCart = [];
-  kasirDraft = { marketer:'', buyerName:'', buyerPhone:'', discount:0, shipping:0, paid:'', status:'lunas', date:'' };
+  kasirDraft = { marketer:'', buyerName:'', buyerPhone:'', discount:0, shipping:0, paid:'', status:'belum', date:'' };
 }
 loadKasirDraft();
 function renderKasir(){
@@ -721,15 +757,15 @@ function renderKasir(){
       <input name="date" type="date" value="${kasirDraft.date || todayInput()}" required>
       <div style="font-size:13px;font-weight:700;margin-top:4px;">Pembayaran</div>
       <select id="input-status" name="status">
+        <option value="belum" ${kasirDraft.status==='lunas'?'':'selected'}>Belum lunas</option>
         <option value="lunas" ${kasirDraft.status==='lunas'?'selected':''}>Lunas (dibayar penuh)</option>
-        <option value="belum" ${kasirDraft.status==='belum'?'selected':''}>Belum lunas</option>
       </select>
       <input id="input-paid" name="paid" type="text" inputmode="numeric" data-rp placeholder="Dibayar sekarang (Rp)" value="${kasirDraft.paid !== '' ? rpFormat(kasirDraft.paid) : rpFormat(subtotal)}">
       <div id="kasir-rest" style="font-size:12px;font-weight:600;"></div>
       <div style="font-size:11px;color:var(--sub);">Isi sebagian jika pembeli mencicil, sisanya tercatat sebagai tagihan. Metode pembayaran:</div>
       <select name="payment">
-        <option value="cash">Cash</option>
         <option value="transfer">Transfer</option>
+        <option value="cash">Cash</option>
       </select>
       <button type="submit" class="btn-primary">Simpan &amp; Buat Nota</button>
     </form>
@@ -793,8 +829,8 @@ function renderKas(){
       <input name="desc" placeholder="Keterangan (opsional)" value="${esc(formDrafts.kas?.desc||'')}">
       <input name="amount" type="text" inputmode="numeric" data-rp placeholder="Jumlah (Rp)" value="${esc(formDrafts.kas?.amount||'')}" required>
       <select name="payment">
-        <option value="cash" ${formDrafts.kas?.payment==='transfer'?'':'selected'}>Cash</option>
-        <option value="transfer" ${formDrafts.kas?.payment==='transfer'?'selected':''}>Transfer</option>
+        <option value="transfer" ${formDrafts.kas?.payment==='cash'?'':'selected'}>Transfer</option>
+        <option value="cash" ${formDrafts.kas?.payment==='cash'?'selected':''}>Cash</option>
       </select>
       <div style="font-size:11px;color:var(--sub);margin-top:2px;">Tanggal transaksi (ubah kalau lupa catat di hari yang sama)</div>
       <input name="date" type="date" value="${formDrafts.kas?.date || todayInput()}" max="${todayInput()}" required>
@@ -850,6 +886,8 @@ function partnerCompute(key){
   const hak = earned + extra;
   return { kgCounted, earned, extra, hak, paid, sisa: hak - paid, rows: rows.sort(cmpNewest), entries: entries.sort(cmpNewest) };
 }
+const bhNote = n => (n||'').replace(/\s*\[kas:[0-9a-f-]+\]/g,'').trim();
+const bhImported = () => { const set = new Set(); partnerEntries.forEach(x=>{ const m = /\[kas:([0-9a-f-]+)\]/.exec(x.note||''); if(m) set.add(m[1]); }); return set; };
 function renderBagiHasil(){
   if(!partnerReady) return `<h1 style="font-size:18px;font-weight:800;margin:0 0 2px;">🤝 Bagi Hasil</h1>
     <div class="card" style="padding:14px;margin-top:12px;font-size:13px;">Menu ini butuh tabel baru di database. Jalankan SQL <b>migration_bagi_hasil.sql</b> di Supabase (SQL Editor), lalu muat ulang halaman.</div>`;
@@ -857,11 +895,13 @@ function renderBagiHasil(){
     const c = partnerCompute(P.key);
     const curRate = partnerRateAt(P.key, new Date().toISOString());
     const pct = c.hak>0 ? Math.max(0, Math.min(100, Math.round(c.paid/c.hak*100))) : 0;
-    const entriesHtml = c.entries.slice(0,12).map(x=>`
+    const entryRow = x=>`
       <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--line);font-size:12px;">
-        <div><div style="font-weight:600;">${fmtDate(x.date)} &middot; ${x.kind==='bayar'?'Diambil / dibayar':'Penyesuaian (+)'}</div>${x.note?`<div style="font-size:11px;color:var(--sub);">${esc(x.note)}</div>`:''}</div>
+        <div><div style="font-weight:600;">${fmtDate(x.date)} &middot; ${x.kind==='bayar'?'Diambil / dibayar':'Penyesuaian (+)'}</div>${bhNote(x.note)?`<div style="font-size:11px;color:var(--sub);">${esc(bhNote(x.note))}</div>`:''}</div>
         <div style="text-align:right;"><b style="color:${x.kind==='bayar'?'var(--danger-ink)':'var(--accent-ink)'};">${x.kind==='bayar'?'-':'+'}${fmtRp(Number(x.amount))}</b><br><button data-bh-del="${x.id}" style="font-size:10px;color:var(--danger-ink);background:none;border:none;font-weight:600;">Hapus</button></div>
-      </div>`).join('') || `<div style="font-size:12px;color:var(--sub);padding:6px 0;">Belum ada catatan pengambilan.</div>`;
+      </div>`;
+    const entriesHtml = (c.entries.slice(0,12).map(entryRow).join('') || `<div style="font-size:12px;color:var(--sub);padding:6px 0;">Belum ada catatan pengambilan.</div>`)
+      + (c.entries.length>12 ? `<details style="margin-top:4px;"><summary style="font-size:12px;font-weight:700;cursor:pointer;">Lihat semua catatan (${c.entries.length})</summary>${c.entries.slice(12).map(entryRow).join('')}</details>` : '');
     const rowsHtml = c.rows.slice(0,30).map(r=>`<div style="display:flex;justify-content:space-between;font-size:11px;padding:3px 0;"><span>${fmtDate(r.date)} &middot; ${esc(r.buyer)} &middot; ${r.kg} kg &times; ${fmtRp(r.rate)}</span><b>${fmtRp(r.share)}</b></div>`).join('');
     return `<div class="card" style="padding:14px;margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -880,6 +920,7 @@ function renderBagiHasil(){
         <button class="btn-primary" data-bh-entry="${P.key}:bayar" style="flex:1;">+ Catat pengambilan</button>
         <button class="btn-secondary" data-bh-entry="${P.key}:tambah" style="flex:1;">+ Penyesuaian</button>
       </div>
+      <button class="btn-secondary" data-bh-import="${P.key}" style="width:100%;margin-top:8px;">&#8644; Tarik pengambilan dari Kas</button>
       <div style="margin-top:10px;">${entriesHtml}</div>
       <details style="margin-top:8px;"><summary style="font-size:12px;font-weight:700;cursor:pointer;">Rincian hak per nota (${c.rows.length})</summary><div style="margin-top:6px;">${rowsHtml || '<div style="font-size:11px;color:var(--sub);">Belum ada. Isi tarif dulu (tombol Tarif di atas).</div>'}</div></details>
     </div>`;
@@ -906,15 +947,60 @@ function openPartnerRate(key){
   </div>`;
   bindAllRp(document.getElementById('modal-root'));
   document.getElementById('close-bh').onclick = ()=>{ document.getElementById('modal-root').innerHTML=''; };
-  document.querySelectorAll('[data-bh-rate-del]').forEach(b=>{ b.onclick = async ()=>{ if(!confirm('Hapus tarif ini?')) return; await sb.from('partner_rates').delete().eq('id', b.dataset.bhRateDel); await fetchAll(); openPartnerRate(key); }; });
+  document.querySelectorAll('[data-bh-rate-del]').forEach(b=>{ b.onclick = async ()=>{ if(!confirm('Hapus tarif ini?')) return; await sb.from('partner_rates').delete().eq('id', b.dataset.bhRateDel); await fetchAll(); toast('Terhapus','del'); openPartnerRate(key); }; });
   document.getElementById('bh-save').onclick = async ()=>{
     const rate = rpVal('bh-rate'); const date = document.getElementById('bh-date').value;
     if(!(rate>0)){ alert('Isi tarif per kg.'); return; }
     if(!date){ alert('Isi tanggal mulai berlaku. Pilih tanggal nota pertama yang ingin dihitung.'); return; }
     const { error } = await sb.from('partner_rates').insert({ partner:key, rate, effective_date:date });
     if(error){ alert('Gagal menyimpan: '+error.message); return; }
-    document.getElementById('modal-root').innerHTML=''; await fetchAll();
+    document.getElementById('modal-root').innerHTML=''; await fetchAll(); toast('Tersimpan');
   };
+}
+function openPartnerImport(key){
+  const P = PARTNERS.find(x=>x.key===key);
+  const catOpts = key==='syifa' ? ['Pak Syifa','Freezer'] : [P.kasCat];
+  const sel = { cats: new Set(catOpts), dep: true, off: new Set() };
+  const cand = ()=>{
+    const done = bhImported();
+    const outs = state.cashflow.filter(c=>c.type==='out' && c.source!=='transaction' && sel.cats.has(c.category) && !done.has(c.id)).map(c=>({ c, kind:'bayar' }));
+    const ins = (key==='syifa' && sel.dep) ? state.cashflow.filter(c=>c.type==='in' && c.source!=='transaction' && c.category==='Saldo' && /syifa/i.test(c.desc||'') && !done.has(c.id)).map(c=>({ c, kind:'tambah' })) : [];
+    return [...outs, ...ins].sort((a,b)=>cmpOldest(a.c,b.c));
+  };
+  const draw = ()=>{
+    const list = cand();
+    const on = list.filter(x=>!sel.off.has(x.c.id));
+    const taken = on.filter(x=>x.kind==='bayar').reduce((s,x)=>s+x.c.amount,0);
+    const dep = on.filter(x=>x.kind==='tambah').reduce((s,x)=>s+x.c.amount,0);
+    document.getElementById('modal-root').innerHTML = `
+    <div style="position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:60;display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;">
+      <div style="background:var(--bg);width:100%;max-width:460px;max-height:calc(100vh - 32px);overflow-y:auto;border-radius:16px;padding:16px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;"><div style="font-weight:800;">Tarik dari Kas &mdash; ${P.name}</div><button id="close-bhi" style="background:none;border:none;font-size:20px;color:var(--sub);">&times;</button></div>
+        <div style="font-size:11px;color:var(--sub);margin-bottom:8px;">Catatan pengeluaran di tab Kas dijadikan catatan &ldquo;sudah diambil&rdquo;. Yang sudah pernah ditarik tidak muncul lagi, jadi aman diulang. Hapus centang untuk catatan yang bukan pengambilan.</div>
+        ${catOpts.map(k=>`<label style="display:flex;gap:8px;font-size:12px;margin:3px 0;align-items:center;"><input type="checkbox" data-bhi-cat="${esc(k)}" ${sel.cats.has(k)?'checked':''} style="width:auto;"> Kategori Kas: <b>${esc(k)}</b></label>`).join('')}
+        ${key==='syifa' ? `<label style="display:flex;gap:8px;font-size:12px;margin:3px 0 8px;align-items:flex-start;"><input type="checkbox" id="bhi-dep" ${sel.dep?'checked':''} style="width:auto;margin-top:2px;"> Setoran modal Pak Syifa (Saldo &middot; Saldo Pak Syifa) sebagai Penyesuaian (+), karena itu uang beliau yang masuk ke usaha</label>` : ''}
+        <div style="max-height:40vh;overflow-y:auto;border-top:1px solid var(--line);">
+          ${list.map(x=>`<label style="display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line);font-size:12px;"><input type="checkbox" data-bhi-row="${x.c.id}" ${sel.off.has(x.c.id)?'':'checked'} style="width:auto;flex:none;"><span style="flex:1;"><b>${fmtDate(x.c.date)}</b> &middot; ${esc(x.c.category)} &middot; ${esc(x.c.desc||'')}</span><b style="color:${x.kind==='bayar'?'var(--danger-ink)':'var(--accent-ink)'};">${x.kind==='bayar'?'-':'+'}${fmtRp(x.c.amount)}</b></label>`).join('') || '<div style="font-size:12px;color:var(--sub);padding:10px 0;">Tidak ada catatan baru untuk ditarik.</div>'}
+        </div>
+        <div style="font-size:12px;margin:8px 0;">Diambil: <b>${fmtRp(taken)}</b>${key==='syifa'?` &middot; Setoran modal: <b>${fmtRp(dep)}</b>`:''} &middot; ${on.length} catatan</div>
+        <button id="bhi-go" class="btn-primary" style="width:100%;" ${on.length?'':'disabled'}>Tarik ${on.length} catatan</button>
+      </div>
+    </div>`;
+    document.getElementById('close-bhi').onclick = ()=>{ document.getElementById('modal-root').innerHTML=''; };
+    document.querySelectorAll('[data-bhi-cat]').forEach(i=>{ i.onchange = ()=>{ i.checked ? sel.cats.add(i.dataset.bhiCat) : sel.cats.delete(i.dataset.bhiCat); draw(); }; });
+    const dp = document.getElementById('bhi-dep'); if(dp) dp.onchange = ()=>{ sel.dep = dp.checked; draw(); };
+    document.querySelectorAll('[data-bhi-row]').forEach(i=>{ i.onchange = ()=>{ i.checked ? sel.off.delete(i.dataset.bhiRow) : sel.off.add(i.dataset.bhiRow); draw(); }; });
+    document.getElementById('bhi-go').onclick = async ()=>{
+      if(window.__busyBh || !on.length) return; window.__busyBh = true; document.getElementById('bhi-go').disabled = true;
+      try{
+        const rows = on.map(x=>({ partner:key, kind:x.kind, amount:x.c.amount, date:x.c.date, payment:x.c.payment||null, note: (x.c.category+' · '+(x.c.desc||'')).trim()+' [kas:'+x.c.id+']' }));
+        const { error } = await sb.from('partner_entries').insert(rows);
+        if(error){ alert('Gagal menarik: '+error.message); return; }
+        document.getElementById('modal-root').innerHTML=''; await fetchAll(); toast('Tersimpan');
+      } finally { window.__busyBh = false; }
+    };
+  };
+  draw();
 }
 function openPartnerEntry(key, kind){
   const P = PARTNERS.find(x=>x.key===key);
@@ -942,19 +1028,68 @@ function openPartnerEntry(key, kind){
     window.__busyBh = true; document.getElementById('bhe-save').disabled = true;
     try{
       const pay = kind==='bayar' ? document.getElementById('bhe-pay').value : null;
-      const { error } = await sb.from('partner_entries').insert({ partner:key, kind, amount, date: dateFromInput(dateStr), payment: pay, note: note||null });
-      if(error){ alert('Gagal menyimpan: '+error.message); return; }
+      let kasId = null;
       if(kind==='bayar' && document.getElementById('bhe-kas').checked){
-        await sb.from('cashflow').insert({ date: dateFromInput(dateStr), type:'out', category:P.kasCat, description: note||('Pengambilan '+P.name), amount, payment: pay, source:'manual' });
+        const { data: cf } = await sb.from('cashflow').insert({ date: dateFromInput(dateStr), type:'out', category:P.kasCat, description: note||('Pengambilan '+P.name), amount, payment: pay, source:'manual' }).select().single();
+        if(cf) kasId = cf.id;
       }
-      document.getElementById('modal-root').innerHTML=''; await fetchAll();
+      const { error } = await sb.from('partner_entries').insert({ partner:key, kind, amount, date: dateFromInput(dateStr), payment: pay, note: ((note||'') + (kasId ? ' [kas:'+kasId+']' : '')).trim() || null });
+      if(error){ alert('Gagal menyimpan: '+error.message); return; }
+      document.getElementById('modal-root').innerHTML=''; await fetchAll(); toast('Tersimpan');
     } finally { window.__busyBh = false; }
   };
 }
+function riwayatSub(){
+  const v = state.riwayatSub;
+  if(isAdminOnly()) return v==='rekap' ? 'rekap' : 'nota';
+  return (v==='nota' || v==='rekap') ? v : 'semua';
+}
+function fmtQty(n){ return (Math.round(Number(n||0)*100)/100).toLocaleString('id-ID'); }
+// Rekap produk: per hari, berapa kilo tiap produk dibuat di nota dan siapa pembelinya (per bulan)
+function renderRekapProduk(){
+  const txs = state.transactions.filter(t=>monthKey(t.date)===state.riwayatMonth);
+  const unitOf = pid => (state.products.find(p=>p.id===pid)||{}).unit || 'kg';
+  const byDay = {}, byProd = {}, byUnit = {};
+  txs.forEach(t=>{
+    const day = toDateInput(t.date); (byDay[day] = byDay[day] || []).push(t);
+    (t.items||[]).forEach(it=>{
+      const q = Number(it.qty)||0, u = unitOf(it.productId);
+      byUnit[u] = (byUnit[u]||0) + q;
+      const o = byProd[it.productId] = byProd[it.productId] || { name: it.name, unit: u, qty: 0, nota: 0 };
+      o.qty += q; o.nota++;
+    });
+  });
+  const totalTxt = Object.entries(byUnit).map(([u,q])=>fmtQty(q)+' '+esc(u)).join(' &middot; ') || '0 kg';
+  const prodRows = Object.values(byProd).sort((a,b)=>b.qty-a.qty).map(o=>`
+    <div style="display:flex;justify-content:space-between;font-size:13px;padding:4px 0;"><span>${esc(o.name)} <span style="color:var(--sub);font-size:11px;">(${o.nota} nota)</span></span><b>${fmtQty(o.qty)} ${esc(o.unit)}</b></div>`).join('');
+  const days = Object.keys(byDay).sort().reverse().map(day=>{
+    const list = byDay[day].slice().sort(cmpNewest);
+    const dayUnit = {};
+    const lines = list.map(t=>(t.items||[]).map(it=>{
+      const u = unitOf(it.productId); dayUnit[u] = (dayUnit[u]||0) + (Number(it.qty)||0);
+      return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--line);font-size:13px;" data-nota="${t.id}">
+        <div style="min-width:0;"><div style="font-weight:600;">${esc(it.name)}</div><div style="font-size:11px;color:var(--sub);">${esc(t.buyerName)}</div></div>
+        <b style="white-space:nowrap;">${fmtQty(it.qty)} ${esc(u)}</b></div>`;
+    }).join('')).join('');
+    const dayTxt = Object.entries(dayUnit).map(([u,q])=>fmtQty(q)+' '+esc(u)).join(' &middot; ');
+    return `<div class="card" style="padding:12px;margin-bottom:10px;">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:2px;"><div style="font-weight:800;font-size:13px;">${fmtDate(day+'T12:00:00')}</div><div style="font-size:12px;font-weight:700;color:var(--brand);">${dayTxt}</div></div>
+      ${lines}
+    </div>`;
+  }).join('') || `<div style="color:var(--sub);font-size:13px;">Belum ada nota bulan ini.</div>`;
+  return `
+    <div class="card" style="padding:12px;margin-bottom:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;"><div style="font-size:12px;font-weight:700;">Total bulan ini</div><div style="font-weight:800;font-size:16px;">${totalTxt}</div></div>
+      <div style="font-size:11px;color:var(--sub);margin-bottom:6px;">${txs.length} nota</div>
+      ${prodRows}
+    </div>
+    ${days}`;
+}
 function renderRiwayat(){
+  const sub = riwayatSub();
   const items = [
     ...state.transactions.map(t=>({...t, kind:'sale'})),
-    ...state.cashflow.filter(c=>c.source!=='transaction').map(c=>({...c, kind:'cash'}))
+    ...(sub==='semua' ? state.cashflow.filter(c=>c.source!=='transaction').map(c=>({...c, kind:'cash'})) : [])
   ].filter(it=>monthKey(it.date)===state.riwayatMonth).sort(cmpNewest);
   const omzet = state.transactions.filter(t=>monthKey(t.date)===state.riwayatMonth).reduce((s,t)=>s+t.total,0);
   const sisaBulan = state.transactions.filter(t=>monthKey(t.date)===state.riwayatMonth).reduce((s,t)=>s+txStatus(t).rest,0);
@@ -985,19 +1120,20 @@ function renderRiwayat(){
   }).join('') || `<div style="color:var(--sub);font-size:13px;">Belum ada riwayat bulan ini.</div>`;
   return `
     <h1 style="font-size:18px;font-weight:800;margin:0 0 2px;">Riwayat</h1>
-    <p style="font-size:12px;color:var(--sub);margin:0 0 14px;">${isAdminOnly()?'Nota penjualan per bulan':'Transaksi &amp; kas per bulan'}</p>
+    <p style="font-size:12px;color:var(--sub);margin:0 0 10px;">${sub==='rekap'?'Rekap kilo per produk per hari':(sub==='nota'||isAdminOnly()?'Nota penjualan per bulan':'Transaksi &amp; kas per bulan')}</p>
+    <div style="display:flex;gap:6px;margin-bottom:12px;">${(isAdminOnly() ? [['nota','Nota'],['rekap','Rekap Produk']] : [['semua','Semua'],['nota','Nota'],['rekap','Rekap Produk']]).map(([k,l])=>`<button data-riwayat-sub="${k}" class="${sub===k?'btn-primary':'btn-secondary'}" style="flex:1;padding:8px 6px;font-size:13px;">${l}</button>`).join('')}</div>
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;">
       <button id="riwayat-prev" class="btn-secondary" style="padding:6px 12px;">&lsaquo;</button>
       <div style="flex:1;text-align:center;font-weight:700;font-size:14px;">${monthLabel(state.riwayatMonth)}</div>
       <button id="riwayat-next" class="btn-secondary" style="padding:6px 12px;">&rsaquo;</button>
     </div>
-    ${marketerSummaryHtml()}
+    ${sub==='rekap' ? renderRekapProduk() : `${marketerSummaryHtml()}
     <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:16px;">
       <div class="card" style="padding:10px;"><div style="font-size:10px;color:var(--sub);">Omzet nota</div><div style="font-weight:800;font-size:14px;color:var(--accent-ink);">${fmtRp(omzet)}</div></div>
       <div class="card" style="padding:10px;"><div style="font-size:10px;color:var(--sub);">Jumlah transaksi</div><div style="font-weight:800;font-size:14px;">${jumlahTransaksi}</div></div>
       <div class="card" style="padding:10px;"><div style="font-size:10px;color:var(--sub);">Sisa tagihan</div><div style="font-weight:800;font-size:14px;color:var(--brand2);">${fmtRp(sisaBulan)}</div></div>
     </div>
-    ${rows}
+    ${rows}`}
   `;
 }
 
@@ -1070,6 +1206,21 @@ function openNota(tx){
         <div style="text-align:center;font-size:10px;color:#888;margin-top:6px;">Terima kasih atas pembelian Anda &middot; Hub. ${PHONE}</div>
         </div>
       </div>
+      <div class="card" style="padding:12px;margin-top:12px;">
+        <div style="font-size:12px;font-weight:700;margin-bottom:4px;">Pencatatan <span style="font-weight:500;color:var(--sub);">(tidak ikut di PDF/PNG)</span></div>
+        ${tx.createdByEmail ? `<div style="font-size:12px;color:var(--sub);">Nota dibuat oleh: <b style="color:var(--ink);">${esc(tx.createdByEmail)}</b></div>` : ''}
+        <div style="margin-top:4px;">${pays.map(p=>`<div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:3px 0;"><span>${shortDate(p.date)} &middot; ${p.payment==='cash'?'Cash':'Transfer'}${p.byEmail?` <span style="color:var(--sub);">&middot; oleh ${esc(p.byEmail)}</span>`:''}</span><b>${fmtRp(p.amount)}</b></div>`).join('') || '<div style="font-size:12px;color:var(--sub);">Belum ada pembayaran.</div>'}</div>
+        ${(isAdminOnly() && st.rest>0) ? `<div style="border-top:1px dashed var(--line);margin-top:8px;padding-top:8px;display:flex;flex-direction:column;gap:8px;">
+          <div style="font-size:12px;font-weight:700;">Catat pembayaran &middot; sisa ${fmtRp(st.rest)}</div>
+          <input id="adm-pay-amount" type="text" inputmode="numeric" data-rp value="${rpFormat(st.rest)}" placeholder="Jumlah dibayar (Rp)">
+          <div style="display:flex;gap:8px;">
+            <select id="adm-pay-method" style="flex:1;"><option value="transfer">Transfer</option><option value="cash">Cash</option></select>
+            <input id="adm-pay-date" type="date" value="${todayInput()}" max="${todayInput()}" style="flex:1;">
+          </div>
+          <button id="adm-pay-save" class="btn-primary">Simpan Pembayaran</button>
+          <div style="font-size:10.5px;color:var(--sub);">Tercatat atas nama <b>${esc(state.email||'akun Anda')}</b>.</div>
+        </div>` : ''}
+      </div>
       ${isAdminOnly() ? '' : (()=>{ const m = txMargin(tx); return `<div class="card" style="padding:12px;margin-top:12px;">
         <div style="font-size:12px;font-weight:700;margin-bottom:4px;">Rincian internal <span style="font-weight:500;color:var(--sub);">(tidak ikut di PDF/PNG)</span></div>
         <div style="font-size:12px;color:var(--sub);">Marketer: <b style="color:var(--ink);">${tx.marketer ? esc(tx.marketer) : '-'}</b></div>
@@ -1081,7 +1232,10 @@ function openNota(tx){
           <div style="font-size:10.5px;color:var(--sub);margin-bottom:4px;">Stok diambil dari produk lain, dihitung dengan harga kantor produk yang keluar.</div>
           ${rc.rows.map(r=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;"><span>${esc(r.name)} ${r.qty} &times; ${r.office!=null?fmtRp(r.office):'?'}</span><b>${r.cost!=null?fmtRp(r.cost):'harga kantor belum diisi'}</b></div>`).join('')}
           <div style="display:flex;justify-content:space-between;font-weight:800;font-size:13px;border-top:1px dashed var(--line);margin-top:4px;padding-top:6px;"><span>Harga asli stok</span><span>${fmtRp(rc.total)}${rc.missing?' *':''}</span></div>
-          <div style="display:flex;justify-content:space-between;font-size:12px;padding-top:3px;"><span>Selisih dari harga nota (${fmtRp(rc.nota)})</span><b>${fmtRp(rc.nota-rc.total)}</b></div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;padding-top:3px;"><span>Harga nota</span><span>${fmtRp(rc.nota)}</span></div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;padding-top:3px;"><span>Dikurangi bagian marketer</span><span>&minus; ${fmtRp(rc.fee)}</span></div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;padding-top:3px;"><span>Dikurangi harga asli stok</span><span>&minus; ${fmtRp(rc.total)}</span></div>
+          <div style="display:flex;justify-content:space-between;font-weight:800;font-size:13px;border-top:1px dashed var(--line);margin-top:4px;padding-top:6px;"><span>Selisih</span><span>${fmtRp(rc.nota-rc.fee-rc.total)}</span></div>
           ${rc.missing?`<div style="font-size:10px;color:var(--sub);">* ${rc.missing} produk stok belum punya harga kantor, belum dihitung.</div>`:''}
         </div>`; })()}
       </div>`; })()}
@@ -1096,6 +1250,17 @@ function openNota(tx){
     </div>
   </div>`;
   document.getElementById('modal-root').innerHTML = html;
+  bindAllRp(document.getElementById('modal-root'));
+  const admPay = document.getElementById('adm-pay-save');
+  if(admPay) admPay.onclick = async ()=>{
+    if(window.__busyPay) return;
+    const amount = rpVal('adm-pay-amount');
+    if(!(amount>0)){ alert('Isi jumlah pembayaran.'); return; }
+    if(amount > st.rest){ alert('Jumlah melebihi sisa tagihan ('+fmtRp(st.rest)+').'); return; }
+    window.__busyPay = true; admPay.disabled = true;
+    try{ await adminAddPayment(tx, amount, document.getElementById('adm-pay-method').value, document.getElementById('adm-pay-date').value); }
+    finally{ window.__busyPay = false; admPay.disabled = false; }
+  };
   document.getElementById('close-nota').onclick = closeNota;
   document.getElementById('close-nota-2').onclick = closeNota;
   document.getElementById('btn-export-pdf').onclick = () => exportNotaPdf(tx);
@@ -1297,8 +1462,8 @@ function renderEditNota(){
           <div style="display:flex;gap:8px;">
             <input type="date" data-pay-date="${i}" value="${p.date}" style="flex:1;">
             <select data-pay-method="${i}" style="flex:1;">
-              <option value="cash" ${p.method==='cash'?'selected':''}>Cash</option>
               <option value="transfer" ${p.method==='transfer'?'selected':''}>Transfer</option>
+              <option value="cash" ${p.method==='cash'?'selected':''}>Cash</option>
             </select>
           </div>
           <div style="display:flex;gap:8px;margin-top:6px;align-items:center;">
@@ -1361,13 +1526,13 @@ function renderEditNota(){
     const paid = d.payments.filter(p=>!p.del).reduce((s,p)=>s+(p.amount||0),0);
     const rest = editTotals().total - paid;
     if(rest<=0){ alert('Nota ini sudah lunas.'); return; }
-    d.payments.push({ id:null, date:todayInput(), origDate:null, amount:rest, method:'cash', prefix:'Cicilan', del:false });
+    d.payments.push({ id:null, date:todayInput(), origDate:null, amount:rest, method:'transfer', prefix:'Cicilan', del:false });
     renderEditNota();
   };
   $('#edit-add-pay').onclick = ()=>{
     syncEditDraft();
     const paid = d.payments.filter(p=>!p.del).reduce((s,p)=>s+(p.amount||0),0);
-    d.payments.push({ id:null, date:todayInput(), origDate:null, amount:Math.max(0, editTotals().total - paid), method:'cash', prefix:'Cicilan', del:false });
+    d.payments.push({ id:null, date:todayInput(), origDate:null, amount:Math.max(0, editTotals().total - paid), method:'transfer', prefix:'Cicilan', del:false });
     renderEditNota();
   };
   $('#edit-add-item').onclick = ()=>{
@@ -1550,6 +1715,20 @@ function attachHandlers(){
     clearFormDraft('produk');
     fp.reset();
   };
+  const fpa = document.getElementById('form-produk-admin');
+  bindFormDraft(fpa, 'produkAdmin');
+  if(fpa) fpa.onsubmit = async e=>{
+    e.preventDefault();
+    if(window.__busyAddProd) return;
+    const f = new FormData(fpa);
+    const name = (f.get('name')||'').trim();
+    if(!name) return;
+    window.__busyAddProd = true; const sb2 = fpa.querySelector('button[type=submit]'); if(sb2) sb2.disabled = true;
+    try{
+      const ok = await adminAddProduct({ name, category: f.get('category'), unit: (f.get('unit')||'kg').trim() || 'kg', stock: Number(f.get('stock')||0), dateReceived: f.get('dateReceived') });
+      if(ok){ clearFormDraft('produkAdmin'); fpa.reset(); }
+    } finally { window.__busyAddProd = false; if(sb2) sb2.disabled = false; }
+  };
   document.querySelectorAll('[data-del-produk]').forEach(b=>{
     b.onclick = async ()=>{ if(confirm('Hapus produk ini?')) await deleteProduct(b.dataset.delProduk); };
   });
@@ -1599,9 +1778,10 @@ function attachHandlers(){
     };
   }
   document.querySelectorAll('[data-bh-rate]').forEach(b=>{ b.onclick = ()=>openPartnerRate(b.dataset.bhRate); });
+  document.querySelectorAll('[data-bh-import]').forEach(b=>{ b.onclick = ()=>openPartnerImport(b.dataset.bhImport); });
   document.querySelectorAll('[data-bh-entry]').forEach(b=>{ b.onclick = ()=>{ const [k,kind] = b.dataset.bhEntry.split(':'); openPartnerEntry(k, kind); }; });
   document.querySelectorAll('[data-bh-del]').forEach(b=>{
-    b.onclick = async ()=>{ if(!confirm('Hapus catatan ini?')) return; await sb.from('partner_entries').delete().eq('id', b.dataset.bhDel); await fetchAll(); };
+    b.onclick = async ()=>{ if(!confirm('Hapus catatan ini?')) return; await sb.from('partner_entries').delete().eq('id', b.dataset.bhDel); await fetchAll(); toast('Terhapus','del'); };
   });
   document.querySelectorAll('[data-office-price]').forEach(b=>{
     b.onclick = ()=>{ const p = state.products.find(x=>x.id===b.dataset.officePrice); if(p) openOfficePrice(p); };
@@ -1773,6 +1953,7 @@ function attachHandlers(){
   if(kasPrev) kasPrev.onclick = ()=>{ state.kasMonth = shiftMonth(state.kasMonth,-1); render(); };
   const kasNext = document.getElementById('kas-next');
   if(kasNext) kasNext.onclick = ()=>{ state.kasMonth = shiftMonth(state.kasMonth,1); render(); };
+  document.querySelectorAll('[data-riwayat-sub]').forEach(b=>{ b.onclick = ()=>{ state.riwayatSub = b.dataset.riwayatSub; render(); }; });
   const riwayatPrev = document.getElementById('riwayat-prev');
   if(riwayatPrev) riwayatPrev.onclick = ()=>{ state.riwayatMonth = shiftMonth(state.riwayatMonth,-1); render(); };
   const riwayatNext = document.getElementById('riwayat-next');
@@ -1809,9 +1990,9 @@ const SUPABASE_ANON_KEY = "sb_publishable_z2sdo9V4EDHQSIs2tAPrkA_ZAp7bB6L";
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 // ---------- MAPPING JS <-> KOLOM DATABASE ----------
-const rowToProduct = r => ({ id:r.id, name:r.name, category:r.category, unit:r.unit, price:Number(r.price), stock:Number(r.stock) });
-const rowToTransaction = r => ({ id:r.id, date:r.date, buyerName:r.buyer_name, buyerPhone:r.buyer_phone, payment:r.payment, items:r.items, subtotal:Number(r.subtotal), discount:Number(r.discount), shipping:Number(r.shipping), total:Number(r.total), marketer:r.marketer||'', officePrices:r.office_prices||null, createdAt:r.created_at });
-const rowToCashflow = r => ({ id:r.id, date:r.date, type:r.type, desc:r.description, amount:Number(r.amount), payment:r.payment, source:r.source, ref:r.ref, category:r.category, createdAt:r.created_at });
+const rowToProduct = r => ({ id:r.id, name:r.name, category:r.category, unit:r.unit, price:Number(r.price), stock:Number(r.stock), addedBy:r.added_by_email||'' });
+const rowToTransaction = r => ({ id:r.id, date:r.date, buyerName:r.buyer_name, buyerPhone:r.buyer_phone, payment:r.payment, items:r.items, subtotal:Number(r.subtotal), discount:Number(r.discount), shipping:Number(r.shipping), total:Number(r.total), marketer:r.marketer||'', officePrices:r.office_prices||null, createdByEmail:r.created_by_email||'', createdAt:r.created_at });
+const rowToCashflow = r => ({ id:r.id, date:r.date, type:r.type, desc:r.description, amount:Number(r.amount), payment:r.payment, source:r.source, ref:r.ref, category:r.category, byEmail:r.by_email||'', createdAt:r.created_at });
 const rowToStockIn = r => ({ id:r.id, productId:r.product_id, date:r.date, qty:Number(r.qty), note:r.note, price: r.price!=null ? Number(r.price) : null, createdAt:r.created_at });
 
 async function fetchAll(){
@@ -1825,7 +2006,7 @@ async function fetchAll(){
     stockTotalsAdmin = totals || null;
     state.products = (products||[]).map(rowToProduct);
     buyersExtra = buyers || [];
-    state.transactions = (notas||[]).map(r=>{ const t = rowToTransaction(r); t._pays = (r.pays||[]).map(p=>({ date:p.date, amount:Number(p.amount), payment:p.payment })); return t; }); state.cashflow = []; state.stockIn = [];
+    state.transactions = (notas||[]).map(r=>{ const t = rowToTransaction(r); t._pays = (r.pays||[]).map(p=>({ id:p.id, date:p.date, amount:Number(p.amount), payment:p.payment, byEmail:p.by_email||'' })); return t; }); state.cashflow = []; state.stockIn = [];
     state.ready = true;
     render();
     return;
@@ -1860,7 +2041,28 @@ async function saveProduct(data){
   if(data.stock > 0){
     await sb.from('stock_in').insert({ product_id: inserted.id, date: dateFromInput(data.dateReceived), qty: data.stock, note: 'Stok awal' });
   }
-  await fetchAll();
+  await fetchAll(); toast('Produk tersimpan');
+}
+async function adminAddProduct(d){
+  const { error } = await sb.rpc('admin_add_product', { p_name: d.name, p_category: d.category, p_unit: d.unit, p_stock: d.stock>0 ? d.stock : 0, p_date: dateFromInput(d.dateReceived) });
+  if(error){
+    const missing = error.code==='PGRST202' || /could not find the function|does not exist/i.test(error.message||'');
+    alert(missing ? 'Fitur ini butuh SQL baru. Minta owner menjalankan file migration_admin_fitur.sql di Supabase (SQL Editor).' : 'Gagal menambah produk: '+error.message);
+    return false;
+  }
+  await fetchAll(); toast('Produk tersimpan');
+  return true;
+}
+async function adminAddPayment(tx, amount, method, dateStr){
+  const { error } = await sb.rpc('add_nota_payment', { p_tx: tx.id, p_amount: amount, p_payment: method, p_date: dateFromInput(dateStr) });
+  if(error){
+    const missing = error.code==='PGRST202' || /could not find the function|does not exist/i.test(error.message||'');
+    alert(missing ? 'Fitur ini butuh SQL baru. Minta owner menjalankan file migration_admin_fitur.sql di Supabase (SQL Editor).' : 'Gagal mencatat pembayaran: '+error.message);
+    return false;
+  }
+  await fetchAll(); toast('Pembayaran tersimpan');
+  const fresh = state.transactions.find(t=>t.id===tx.id); if(fresh) openNota(fresh);
+  return true;
 }
 async function adjustStock(productId, delta){
   const { data: cur, error: e0 } = await sb.from('products').select('stock').eq('id', productId).single();
@@ -1877,14 +2079,14 @@ async function saveAdjustment(productId, kind, delta, dateStr, note){
   if(error){ alert('Gagal menyimpan. Pastikan SQL migration_stok_lanjutan.sql sudah dijalankan di Supabase.\n\n'+error.message); return false; }
   const ok = await adjustStock(productId, delta);
   if(!ok) alert('Catatan tersimpan, tetapi stok produk gagal diubah. Cek lewat Riwayat produk > Samakan stok.');
-  await fetchAll();
+  await fetchAll(); toast('Tersimpan');
   return true;
 }
 async function deleteAdjustment(a){
   const { data: del, error } = await sb.from('stock_adjustments').delete().eq('id', a.id).select();
   if(error || !del || !del.length){ alert('Gagal menghapus catatan.'); return; }
   await adjustStock(a.product_id, -Number(a.delta));
-  await fetchAll();
+  await fetchAll(); toast('Terhapus', 'del');
 }
 async function deleteStockIn(stockInId, productId){
   const row = state.stockIn.find(s=>s.id===stockInId);
@@ -1895,7 +2097,7 @@ async function deleteStockIn(stockInId, productId){
     return;
   }
   await adjustStock(productId, -row.qty);
-  await fetchAll();
+  await fetchAll(); toast('Terhapus', 'del');
 }
 async function updateStockIn(stockInId, productId, newQty, newPrice, newDateStr, newNote){
   const row = state.stockIn.find(s=>s.id===stockInId);
@@ -1907,7 +2109,7 @@ async function updateStockIn(stockInId, productId, newQty, newPrice, newDateStr,
   }
   const diff = newQty - row.qty;
   if(diff!==0) await adjustStock(productId, diff);
-  await fetchAll();
+  await fetchAll(); toast('Tersimpan');
   return true;
 }
 function openEditStockIn(row, p){
@@ -1945,12 +2147,12 @@ async function saveStockIn(productId, qty, dateStr, note, price){
   if(e1){ alert('Gagal mencatat stok masuk: '+e1.message); return; }
   const okStock = await adjustStock(productId, qty);
   if(!okStock){ alert('Stok masuk tercatat, tapi gagal update stok produk. Cek lewat Riwayat produk > Cocokkan stok.'); }
-  await fetchAll();
+  await fetchAll(); toast('Stok masuk tersimpan');
 }
 async function deleteProduct(id){
   const { error } = await sb.from('products').delete().eq('id', id);
   if(error){ alert('Gagal menghapus produk: '+error.message); return; }
-  await fetchAll();
+  await fetchAll(); toast('Produk dihapus', 'del');
 }
 async function saveTransaction(tx){
   const { data: rpcRow, error: rpcErr } = await sb.rpc('create_nota', {
@@ -1962,7 +2164,7 @@ async function saveTransaction(tx){
     const t = rowToTransaction(rpcRow);
     const paid = Math.min(tx.total, Math.max(0, tx.paid||0));
     t._pays = paid>0 ? [{ date: tx.date, amount: paid, payment: tx.payment }] : [];
-    await fetchAll();
+    await fetchAll(); toast('Nota tersimpan');
     return state.transactions.find(x=>x.id===t.id) || t;
   }
   const fnMissing = rpcErr && (rpcErr.code==='PGRST202' || /could not find the function|does not exist/i.test(rpcErr.message||''));
@@ -1982,7 +2184,7 @@ async function saveTransaction(tx){
   }
   if(stockFail) alert('Nota tersimpan, tapi stok sebagian produk gagal dikurangi (kemungkinan izin database). Cek stok manual lewat Stock Opname.');
   if(tx.paid>0) await sb.from('cashflow').insert({ date: tx.date, type:'in', category:'Penjualan Produk', description:`Penjualan - ${tx.buyerName}`, amount: tx.paid, payment: tx.payment, source:'transaction', ref: inserted.id });
-  await fetchAll();
+  await fetchAll(); toast('Nota tersimpan');
   return rowToTransaction(inserted);
 }
 async function updateTransaction(oldTx, d){
@@ -2024,7 +2226,7 @@ async function updateTransaction(oldTx, d){
     }
   }
   if(payFail) alert('Sebagian perubahan pembayaran ditolak database. Pastikan SQL migration pembayaran (migration_pembayaran.sql) sudah dijalankan.');
-  await fetchAll();
+  await fetchAll(); toast('Perubahan nota tersimpan');
   return state.transactions.find(t=>t.id===oldTx.id) || null;
 }
 async function cancelTransaction(tx){
@@ -2039,7 +2241,7 @@ async function cancelTransaction(tx){
     alert('Gagal membatalkan transaksi. Pastikan SQL migration_batalkan.sql sudah dijalankan di Supabase.');
     return;
   }
-  await fetchAll();
+  await fetchAll(); toast('Transaksi dibatalkan', 'del');
   closeNota();
   alert('Transaksi dibatalkan dan stok sudah dikembalikan.');
 }
@@ -2049,7 +2251,7 @@ async function transferCashToBank(amount, dateStr){
   const { error: e2 } = await sb.from('cashflow').insert({ date, type:'in', category:'Setor Tunai ke Rekening', description:'Setoran tunai dari kas (ATM/bank)', amount, payment:'transfer', source:'manual' });
   if(e1 || e2){ alert('Gagal mencatat setoran: '+(e1?.message||e2?.message)); return; }
   state.kasMonth = monthKey(date);
-  await fetchAll();
+  await fetchAll(); toast('Setoran tersimpan');
 }
 async function deleteCashEntry(c){
   const isSetor = c.category==='Setor Tunai ke Rekening';
@@ -2062,13 +2264,13 @@ async function deleteCashEntry(c){
   }
   const { data: del, error } = await sb.from('cashflow').delete().in('id', ids).eq('source','manual').select();
   if(error || !del || del.length===0){ alert('Gagal menghapus. Hanya owner yang boleh menghapus catatan kas.'); return; }
-  await fetchAll();
+  await fetchAll(); toast('Terhapus', 'del');
 }
 async function updateCashEntry(c, d){
   const { data: upd, error } = await sb.from('cashflow').update({ date: dateFromInput(d.date, c.date), category: d.category, description: d.desc, amount: d.amount, payment: d.payment }).eq('id', c.id).eq('source','manual').select();
   if(error || !upd || upd.length===0){ alert('Gagal menyimpan perubahan kas.'); return false; }
   state.kasMonth = monthKey(upd[0].date);
-  await fetchAll();
+  await fetchAll(); toast('Tersimpan');
   return true;
 }
 function openEditKas(c){
@@ -2085,7 +2287,7 @@ function openEditKas(c){
         <select id="ek-cat">${cats.map(x=>`<option value="${esc(x)}" ${x===c.category?'selected':''}>${esc(x)}</option>`).join('')}</select>
         <input id="ek-desc" value="${esc(c.desc||'')}" placeholder="Keterangan">
         <input id="ek-amount" type="text" inputmode="numeric" data-rp value="${rpFormat(c.amount)}" placeholder="Jumlah (Rp)">
-        <select id="ek-pay"><option value="cash" ${c.payment==='cash'?'selected':''}>Cash</option><option value="transfer" ${c.payment==='transfer'?'selected':''}>Transfer</option></select>
+        <select id="ek-pay"><option value="transfer" ${c.payment==='cash'?'':'selected'}>Transfer</option><option value="cash" ${c.payment==='cash'?'selected':''}>Cash</option></select>
         <button id="ek-save" class="btn-primary">Simpan</button>
       </div>
     </div>
@@ -2102,7 +2304,7 @@ function openEditKas(c){
 async function saveCashflow(entry){
   const { error } = await sb.from('cashflow').insert({ date: entry.date, type: entry.type, category: entry.category, description: entry.desc, amount: entry.amount, payment: entry.payment, source:'manual' });
   if(error){ alert('Gagal menyimpan kas: '+error.message); return; }
-  await fetchAll();
+  await fetchAll(); toast('Tersimpan');
 }
 async function init(){
   state.ready = false;
@@ -2126,6 +2328,7 @@ async function showApp(user){
   history.replaceState(null, '', window.location.pathname); // bersihkan token dari URL
   const { data: profile } = await sb.from('profiles').select('full_name, role').eq('id', user.id).single();
   state.role = profile?.role || 'admin';
+  state.email = user.email || '';
   const badge = document.getElementById('user-badge');
   if(badge) badge.textContent = `Masuk sebagai: ${profile?.full_name || user.email} (${state.role === 'owner' ? 'Owner' : 'Admin'})`;
   init();
